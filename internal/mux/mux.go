@@ -8,7 +8,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"sync"
+	"time"
 
 	"github.com/pion/ice/v4"
 	"github.com/pion/logging"
@@ -39,10 +41,19 @@ type Mux struct {
 	endpoints  map[*Endpoint]MatchFunc
 	isClosed   bool
 
-	pendingPackets [][]byte
+	pendingPackets []pendingPacket
 
 	closedCh chan struct{}
 	log      logging.LeveledLogger
+}
+
+type pendingPacket struct {
+	payload    []byte
+	attributes packetio.Attributes
+}
+
+type attributeReader interface {
+	ReadWithAttributes([]byte, packetio.Attributes) (int, packetio.Attributes, error)
 }
 
 // NewMux creates a new Mux.
@@ -118,8 +129,11 @@ func (m *Mux) readLoop() {
 	}()
 
 	buf := make([]byte, m.bufferSize)
+	var stamps arrivalTimes
+	var attrs packetio.Attributes
 	for {
-		n, err := m.nextConn.Read(buf)
+		n, read, err := readWithAttributes(m.nextConn, buf, attrs)
+		arrival := time.Now()
 		switch {
 		case errors.Is(err, io.EOF), errors.Is(err, ice.ErrClosed):
 			return
@@ -133,7 +147,10 @@ func (m *Mux) readLoop() {
 			return
 		}
 
-		if err = m.dispatch(buf[:n]); err != nil {
+		attrs = read
+		attrs.Set(arrivalTimeKey, stamps.next(arrival))
+
+		if err = m.dispatch(buf[:n], attrs); err != nil {
 			if errors.Is(err, io.ErrClosedPipe) {
 				// if the buffer was closed, that's not an error we care to report
 				return
@@ -145,7 +162,16 @@ func (m *Mux) readLoop() {
 	}
 }
 
-func (m *Mux) dispatch(buf []byte) error {
+func readWithAttributes(conn net.Conn, buf []byte, attrs packetio.Attributes) (int, packetio.Attributes, error) {
+	if reader, ok := conn.(attributeReader); ok {
+		return reader.ReadWithAttributes(buf, attrs)
+	}
+	n, err := conn.Read(buf)
+
+	return n, attrs[:0], err
+}
+
+func (m *Mux) dispatch(buf []byte, attrs packetio.Attributes) error {
 	if len(buf) == 0 {
 		m.log.Warnf("Warning: mux: unable to dispatch zero length packet")
 
@@ -178,7 +204,10 @@ func (m *Mux) dispatch(buf []byte) error {
 					buf[0], //nolint:gosec // G602, false positive?
 					len(m.pendingPackets),
 				)
-				m.pendingPackets = append(m.pendingPackets, append([]byte{}, buf...))
+				m.pendingPackets = append(m.pendingPackets, pendingPacket{
+					payload:    slices.Clone(buf),
+					attributes: slices.Clone(attrs),
+				})
 			}
 		}
 
@@ -186,7 +215,7 @@ func (m *Mux) dispatch(buf []byte) error {
 	}
 
 	m.lock.Unlock()
-	_, err := endpoint.buffer.Write(buf, nil)
+	_, err := endpoint.buffer.Write(buf, attrs)
 
 	// Expected when bytes are received faster than the endpoint can process them (#2152, #2180)
 	if errors.Is(err, packetio.ErrFull) {
@@ -202,14 +231,14 @@ func (m *Mux) handlePendingPackets(endpoint *Endpoint, matchFunc MatchFunc) {
 	m.lock.Lock()
 	defer m.lock.Unlock()
 
-	pendingPackets := make([][]byte, 0, len(m.pendingPackets))
-	for _, buf := range m.pendingPackets {
-		if matchFunc(buf) {
-			if _, err := endpoint.buffer.Write(buf, nil); err != nil {
+	pendingPackets := make([]pendingPacket, 0, len(m.pendingPackets))
+	for _, pkt := range m.pendingPackets {
+		if matchFunc(pkt.payload) {
+			if _, err := endpoint.buffer.Write(pkt.payload, pkt.attributes); err != nil {
 				m.log.Warnf("Warning: mux: error writing packet to endpoint from pending queue: %s", err)
 			}
 		} else {
-			pendingPackets = append(pendingPackets, buf)
+			pendingPackets = append(pendingPackets, pkt)
 		}
 	}
 	m.pendingPackets = pendingPackets

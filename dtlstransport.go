@@ -27,6 +27,7 @@ import (
 	"github.com/pion/logging"
 	"github.com/pion/rtcp"
 	"github.com/pion/srtp/v3"
+	"github.com/pion/transport/v5/packetio"
 	"github.com/pion/webrtc/v4/internal/mux"
 	"github.com/pion/webrtc/v4/internal/util"
 	"github.com/pion/webrtc/v4/pkg/rtcerr"
@@ -83,8 +84,22 @@ type srtpRTPReader struct {
 	readStream *srtp.ReadStreamSRTP
 }
 
-func (r *srtpRTPReader) Read(in []byte, a interceptor.Attributes) (int, interceptor.Attributes, error) {
-	n, err := r.readStream.Read(in)
+var srtpAttributesPool = sync.Pool{ //nolint:gochecknoglobals
+	New: func() any { return new(packetio.Attributes) },
+}
+
+func (r *srtpRTPReader) Read(in []byte, attributes interceptor.Attributes) (int, interceptor.Attributes, error) {
+	attrs, _ := srtpAttributesPool.Get().(*packetio.Attributes)
+	n, read, err := r.readStream.ReadWithAttributes(in, *attrs)
+	if arrival, ok := mux.ArrivalTimeFromAttributes(read); ok && err == nil {
+		if attributes == nil {
+			attributes = make(interceptor.Attributes)
+		}
+		attributes.SetArrivalTime(arrival)
+	}
+	clear(read)
+	*attrs = read[:0]
+	srtpAttributesPool.Put(attrs)
 	if errors.Is(err, io.EOF) {
 		// OpenReadStream returns the existing stream of a SSRC, so a stream may have more than one
 		// reader: a remote description that names one RTX SSRC in several media sections, or a
@@ -93,7 +108,7 @@ func (r *srtpRTPReader) Read(in []byte, a interceptor.Attributes) (int, intercep
 		_ = r.readStream.SetReadDeadline(time.Now())
 	}
 
-	return n, a, err
+	return n, attributes, err
 }
 
 // NewDTLSTransport creates a new DTLSTransport.

@@ -24,7 +24,7 @@ func TestNoEndpoints(t *testing.T) {
 	require.NoError(t, cb.Close())
 
 	mux := NewMux(Config{Conn: ca, BufferSize: testPipeBufferSize, LoggerFactory: logging.NewDefaultLoggerFactory()})
-	require.NoError(t, mux.dispatch(make([]byte, 1)))
+	require.NoError(t, mux.dispatch(make([]byte, 1), nil))
 	require.NoError(t, mux.Close())
 	require.NoError(t, ca.Close())
 }
@@ -248,7 +248,7 @@ func BenchmarkDispatch(b *testing.B) {
 	b.StartTimer()
 
 	for i := 0; i < b.N; i++ {
-		err := mux.dispatch(buf)
+		err := mux.dispatch(buf, nil)
 		if err != nil {
 			b.Errorf("dispatch: %v", err)
 		}
@@ -268,14 +268,14 @@ func TestPendingQueue(t *testing.T) {
 	}
 
 	// Assert empty packets don't end up in queue
-	require.NoError(t, mux.dispatch([]byte{}))
+	require.NoError(t, mux.dispatch([]byte{}, nil))
 	require.Equal(t, len(mux.pendingPackets), 0)
 
 	// Test Happy Case
 	inBuffer := []byte{20, 1, 2, 3, 4}
 	outBuffer := make([]byte, len(inBuffer))
 
-	require.NoError(t, mux.dispatch(inBuffer))
+	require.NoError(t, mux.dispatch(inBuffer, nil))
 
 	endpoint := mux.NewEndpoint(MatchDTLS)
 	require.NotNil(t, endpoint)
@@ -287,7 +287,84 @@ func TestPendingQueue(t *testing.T) {
 
 	// Assert limit on pendingPackets
 	for i := 0; i <= 100; i++ {
-		require.NoError(t, mux.dispatch([]byte{64, 65, 66}))
+		require.NoError(t, mux.dispatch([]byte{64, 65, 66}, nil))
 	}
 	require.Equal(t, len(mux.pendingPackets), maxPendingPackets)
+}
+
+type attributeConn struct {
+	net.Conn
+}
+
+type testAttributeKey struct{}
+
+func (c *attributeConn) ReadWithAttributes(b []byte, attrs packetio.Attributes) (int, packetio.Attributes, error) {
+	n, err := c.Conn.Read(b)
+	attrs = attrs[:0]
+	attrs.Set(testAttributeKey{}, "ecn")
+
+	return n, attrs, err
+}
+
+func TestArrivalTime(t *testing.T) {
+	for _, withAttributes := range []bool{false, true} {
+		in, out := net.Pipe()
+		conn := out
+		if withAttributes {
+			conn = &attributeConn{out}
+		}
+		mux := NewMux(Config{Conn: conn, BufferSize: 1500, LoggerFactory: logging.NewDefaultLoggerFactory()})
+		endpoint := mux.NewEndpoint(MatchAll)
+
+		before := time.Now()
+		_, err := in.Write([]byte{128, 1, 2})
+		require.NoError(t, err)
+		time.Sleep(20 * time.Millisecond) // a late read must not move the arrival time
+
+		readStart := time.Now()
+		buf := make([]byte, 1500)
+		n, attrs, err := endpoint.ReadWithAttributes(buf, nil)
+		require.NoError(t, err)
+		require.Equal(t, []byte{128, 1, 2}, buf[:n])
+
+		arrival, ok := ArrivalTimeFromAttributes(attrs)
+		require.True(t, ok)
+		require.False(t, arrival.Before(before))
+		require.Less(t, arrival.Sub(before), readStart.Sub(before)/2)
+		if withAttributes {
+			require.Equal(t, "ecn", attrs.Get(testAttributeKey{}))
+		}
+
+		require.NoError(t, mux.Close())
+		require.NoError(t, in.Close())
+	}
+}
+
+func TestPendingQueueKeepsAttributes(t *testing.T) {
+	mux := &Mux{
+		endpoints: make(map[*Endpoint]MatchFunc),
+		log:       logging.NewDefaultLoggerFactory().NewLogger("mux"),
+	}
+	var stamps arrivalTimes
+	arrival := time.Now()
+	var attrs packetio.Attributes
+	attrs.Set(arrivalTimeKey, stamps.next(arrival))
+	require.NoError(t, mux.dispatch([]byte{20, 1, 2}, attrs))
+
+	endpoint := mux.NewEndpoint(MatchDTLS)
+	_, read, err := endpoint.ReadWithAttributes(make([]byte, 3), nil)
+	require.NoError(t, err)
+	got, ok := ArrivalTimeFromAttributes(read)
+	require.True(t, ok)
+	require.True(t, arrival.Equal(got))
+}
+
+func TestArrivalTimesDoNotAllocatePerPacket(t *testing.T) {
+	var stamps arrivalTimes
+	now := time.Now()
+	first := stamps.next(now)
+	require.NotSame(t, first, stamps.next(now))
+	require.Zero(t, testing.AllocsPerRun(arrivalTimesBlockSize*4, func() {
+		stamps.next(now)
+	}))
 }
